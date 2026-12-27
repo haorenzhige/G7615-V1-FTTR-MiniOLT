@@ -1,0 +1,4 @@
+g7615-miniolt firmware 1.0 (2026-12-27)
+based on ZWRT 25.12-SNAPSHOT r0-b3bbdd6 (7.3.10) for ZTE G7615 V1 (ZX279132)
+components: XMAC0 mini-olt netdev + fttr0 0x0702/GEM256 software bridge +
+FPGA bitstream autoload + per-unit UX3326 calibration init + xpondrv supervisor

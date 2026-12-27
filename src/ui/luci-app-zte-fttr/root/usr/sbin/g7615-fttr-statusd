@@ -1,0 +1,86 @@
+#!/bin/sh
+# G7615 V1 FTTR LuCI read-only status collector.
+# Queries the vendor xpondrv diagnostic interface periodically, reads UX3326
+# DDM (read-only I2C) and writes a small key=value snapshot for rpcd.
+
+RUN=/tmp/g7615-miniolt
+OUT="$RUN/ui_status"
+LIB=/usr/libexec/g7615-miniolt
+LOG="$RUN/xpondrv.log"
+
+mkdir -p "$RUN"
+q=0
+
+while :; do
+	ts=""
+	read -r up_sec _ < /proc/uptime 2>/dev/null && ts="${up_sec%.*}"
+
+	xp=0; hb=0; sup=0
+	pidof ld-linux.so.3 >/dev/null 2>&1 && xp=1
+	pidof g7615_tx_heartbeat >/dev/null 2>&1 && hb=1
+	pidof g7615-miniolt-supervisor >/dev/null 2>&1 && sup=1
+
+	online=0; mibup=0; work=0; alm=0; mibrst=0; sn=""; eqd=""
+	if [ "$xp" = "1" ]; then
+		(cd "$LIB" && ./lib/ld-linux.so.3 --library-path ./lib ./minioltdebug OmciShowOntState 0 1) >/dev/null 2>&1
+		if [ $((q % 6)) -eq 0 ]; then
+			(cd "$LIB" && ./lib/ld-linux.so.3 --library-path ./lib ./minioltdebug showOltMacMuxOnuTable 0 1) >/dev/null 2>&1
+		fi
+		sleep 2
+
+		line=$(grep -a "online,mibuploadSucc" "$LOG" 2>/dev/null | tail -n 1)
+		if [ -n "$line" ]; then
+			vals=$(printf '%s\n' "$line" | sed -n 's/.*]\.\.\.\[\([0-9]*\),\([0-9]*\),\([0-9]*\),\([0-9]*\),\([0-9]*\)\].*/\1 \2 \3 \4 \5/p')
+			set -- $vals
+			if [ "$#" -eq 5 ]; then
+				online=$1; mibup=$2; work=$3; alm=$4; mibrst=$5
+			fi
+		fi
+		sn=$(grep -a "Ops sn:" "$LOG" 2>/dev/null | tail -n 1 | sed -n 's/.*Ops sn:[[:space:]]*\([A-Za-z0-9]*\).*/\1/p')
+		[ -n "$sn" ] && sn=$(printf '%s' "$sn" | tr 'a-z' 'A-Z')
+		eqd=$(grep -a "Eqd:" "$LOG" 2>/dev/null | tail -n 1 | sed -n 's/.*Eqd:[[:space:]]*\([0-9]*\).*/\1/p')
+	fi
+
+	ddm_ok=0; cal_ok=0; cal_crc=""; temp_c=""; vcc_v=""; bias_ma=""; tx_dbm=""
+	if [ -x /usr/bin/g7615_ux3326_diag ] && [ -e /dev/i2c-1 ] && [ -s "$RUN/bob_ux3326.bin" ]; then
+		diag=$(/usr/bin/g7615_ux3326_diag /dev/i2c-1 "$RUN/bob_ux3326.bin" 2>/dev/null)
+		c=$(printf '%s\n' "$diag" | sed -n 's/.*crc_ok=\([01]\).*/\1/p' | head -n 1)
+		[ "$c" = "1" ] && cal_ok=1
+		cal_crc=$(printf '%s\n' "$diag" | sed -n 's/.*stored_crc32=\([^ ]*\).*/\1/p' | head -n 1)
+		dl=$(printf '%s\n' "$diag" | sed -n 's/.*DDM decoded: temp=\([-0-9.]*\) C vcc=\([-0-9.]*\) V bias=\([-0-9.]*\) mA txp=\([-0-9.]*\) dBm.*/\1 \2 \3 \4/p' | head -n 1)
+		set -- $dl
+		if [ "$#" -eq 4 ]; then
+			ddm_ok=1; temp_c=$1; vcc_v=$2; bias_ma=$3; tx_dbm=$4
+		fi
+	fi
+
+	# Exclude permanent entries (including fttr0's own bridge-port MAC).
+	fdb=$(bridge fdb show brport fttr0 2>/dev/null | awk 'length($1)==17 && $2=="master" && $3=="br-lan" && $4!="permanent" {printf "%s,", $1}')
+
+	tmp="$OUT.tmp.$$"
+	{
+		echo "ts=$ts"
+		echo "xpondrv=$xp"
+		echo "heartbeat=$hb"
+		echo "supervisor=$sup"
+		echo "online=$online"
+		echo "mibupload=$mibup"
+		echo "work=$work"
+		echo "alm_sync=$alm"
+		echo "mibreset=$mibrst"
+		echo "sn=$sn"
+		echo "eqd=$eqd"
+		echo "ddm_ok=$ddm_ok"
+		echo "cal_ok=$cal_ok"
+		echo "cal_crc=$cal_crc"
+		echo "temp_c=$temp_c"
+		echo "vcc_v=$vcc_v"
+		echo "bias_ma=$bias_ma"
+		echo "tx_dbm=$tx_dbm"
+		echo "fdb=$fdb"
+	} > "$tmp" 2>/dev/null
+	mv -f "$tmp" "$OUT"
+
+	q=$((q + 1))
+	sleep 3
+done

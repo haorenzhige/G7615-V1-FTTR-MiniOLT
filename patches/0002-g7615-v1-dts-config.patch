@@ -1,0 +1,89 @@
+diff --git a/target/linux/zte/files/arch/arm64/boot/dts/zte/zx279132-zte-g7615.dts b/target/linux/zte/files/arch/arm64/boot/dts/zte/zx279132-zte-g7615.dts
+old mode 100644
+new mode 100755
+index 6d3122d..61d92b3
+--- a/target/linux/zte/files/arch/arm64/boot/dts/zte/zx279132-zte-g7615.dts
++++ b/target/linux/zte/files/arch/arm64/boot/dts/zte/zx279132-zte-g7615.dts
+@@ -354,3 +354,60 @@
+ 	memory-region = <&woe_ddr_reserved>;
+ 	status = "okay";
+ };
++
++/*
++ * G7615 V1 downstream FTTR support (persistent firmware build).
++ *
++ * ZX279132 SoC already has an SSP0 controller node in zx279132.dtsi;
++ * ZWRT leaves it disabled.  On G7615 V1 p1-0..p1-4 are the candidate pins
++ * for the external XC7A100T configuration interface.  Enabling SSP0 with a
++ * spidev child lets userspace send fpga_firmware.bin after pulsing GPIO63
++ * and checking DONE on GPIO28.  This does not yet enable the vendor FPGA
++ * register/UX3326/OLT stack.
++ *
++ * Requires CONFIG_SPI_ZX279133_SSP=y and CONFIG_SPI_SPIDEV=y.  The stock
++ * upstream image has neither, so this fragment is inert unless rebuilt.
++ * The current SSP PIO driver limits each spidev transfer to 16 bytes.
++ */
++&ssp0 {
++	status = "okay";
++
++	fpga_cfg: spidev@0 {
++		compatible = "rohm,dh2228fv";
++		reg = <0>;
++		spi-max-frequency = <1000000>;
++	};
++};
++
++/*
++ * Enable the existing I2C1 controller for the UX3326 BOSA control.
++ *
++ * Deliberately NO pinctrl-0 / pinctrl-names here.  Vendor U-Boot (PWM command)
++ * and DTB configs prove p0-9/p0-10 mux1 are PWM0/PWM1, while vendor board
++ * pinmux-table writes and the i2c1-pins group select mux0 = I2C1.  U-Boot and
++ * vendor zte_gpio_init both write p0-9/p0-10=mux0 before Linux and never switch
++ * them to PWM during normal boot.  This keeps the running pinctrl value
++ * untouched and lets the standard i2c1 driver probe the two vendor clients.
++ */
++&i2c1 {
++	status = "okay";
++};
++
++/*
++ * ZX279132 external-FPGA mini-OLT (downstream FTTR) support.
++ *
++ * The G7615 V1 uses XMAC1/XPCS1/Uni-SerDes lane1 for the 2.5G RJ45 lan1
++ * (primary-hw-port = 6).  XMAC0/XPCS0/Uni-SerDes lane0 is unused by the
++ * stock ZWRT port map; the vendor board table puts the mini-OLT on
++ * hw_port 5 (0-based port index 4) in 2500BASE-X mode.  Restore lane0 in
++ * the nppt phys list, enable XPCS0 and mark the port as mini-OLT.
++ */
++&nppt {
++	zte,zx279132-miniolt;
++	phys = <&uni_serdes 1>, <&uni_serdes 0>;
++	phy-names = "serdes", "lan-serdes";
++};
++
++&xpcs0 {
++	status = "okay";
++};
+diff --git a/target/linux/zte/zx279133/config-7.3 b/target/linux/zte/zx279133/config-7.3
+index 25cffac..95f0052 100644
+--- a/target/linux/zte/zx279133/config-7.3
++++ b/target/linux/zte/zx279133/config-7.3
+@@ -3029,7 +3029,7 @@ CONFIG_SPI_MEM=y
+ # CONFIG_SPI_XILINX is not set
+ # CONFIG_SPI_XLP is not set
+ CONFIG_SPI_ZX279133_SFC=y
+-# CONFIG_SPI_ZX279133_SSP is not set
++CONFIG_SPI_ZX279133_SSP=y
+ # CONFIG_SPI_ZYNQMP_GQSPI is not set
+ # CONFIG_SPI_AMD is not set
+ 
+@@ -3041,7 +3041,7 @@ CONFIG_SPI_ZX279133_SFC=y
+ #
+ # SPI Protocol Masters
+ #
+-# CONFIG_SPI_SPIDEV is not set
++CONFIG_SPI_SPIDEV=y
+ # CONFIG_SPI_LOOPBACK_TEST is not set
+ # CONFIG_SPI_TLE62X0 is not set
+ # CONFIG_SPI_SLAVE is not set

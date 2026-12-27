@@ -1,0 +1,34 @@
+# build outputs / binaries / generated files
+*.o
+*.ko
+*.mod
+*.mod.c
+*.mod.o
+*.cmd
+*.bin
+*.itb
+*.zip
+*.tar.gz
+*.tgz
+*.log
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+
+# local build trees and extracted vendor firmware
+.build/
+build/
+build_dir/
+staging_dir/
+tmp/
+logs/
+extracted/
+backup/
+firmware/out*/
+firmware/*.bin
+
+# compiled userspace tool outputs
+/src/tools/g7615_*
+!/src/tools/g7615_*.c
+!/src/tools/g7615_*.md

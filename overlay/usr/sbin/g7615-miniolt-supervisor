@@ -1,0 +1,151 @@
+#!/bin/sh
+# G7615 V1 downstream FTTR mini-OLT supervisor.
+# Loads the FPGA bitstream, initializes the per-unit UX3326 calibration,
+# runs the vendor ARM32 xpondrv under a 5 s kernel TX safety lease and keeps
+# the fttr0 software bridge port attached to br-lan.
+
+RUN=/tmp/g7615-miniolt
+LOG=$RUN/service.log
+MODDIR=/lib/modules/7.3.10
+BINDIR=/usr/bin
+LIBEXEC=/usr/libexec/g7615-miniolt
+CAL=$RUN/bob_ux3326.bin
+XP_LOG=$RUN/xpondrv.log
+AUTO_BRIDGE=${G7615_MINOLT_AUTO_BRIDGE:-1}
+
+mkdir -p "$RUN"
+
+log() {
+	echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"
+	logger -t g7615-miniolt "$*" 2>/dev/null
+}
+
+txoff() {
+	[ -c /dev/spidev1.0 ] &&
+		"$BINDIR/g7615_fpga_txoff" /dev/spidev1.0 >> "$LOG" 2>&1
+}
+
+HB_PID=""
+XP_PID=""
+
+cleanup() {
+	trap - TERM INT
+	[ -n "$XP_PID" ] && kill -9 "$XP_PID" 2>/dev/null
+	[ -n "$HB_PID" ] && kill -9 "$HB_PID" 2>/dev/null
+	killall -9 xpondrv 2>/dev/null
+	killall -9 g7615_tx_heartbeat 2>/dev/null
+	killall -9 g7615_pty_run 2>/dev/null
+	txoff
+	log "stopped; TX forced off"
+	exit 0
+}
+
+fail() {
+	log "FATAL: $*; TX left off"
+	txoff
+	exit 1
+}
+
+trap cleanup TERM INT
+
+log "starting G7615 V1 mini-OLT service"
+
+# Make sure the patched NPU driver is present. Normally kmod loads it from
+# /etc/modules.d/30-zte-npu before rcS reaches this service.
+if ! grep -q '^npu ' /proc/modules; then
+	insmod "$MODDIR/npu.ko" vlan_offload=1 >> "$LOG" 2>&1 ||
+		fail "cannot load npu.ko"
+fi
+
+n=0
+while [ ! -e /sys/class/net/mini-olt ] && [ "$n" -lt 20 ]; do
+	sleep 1
+	n=$((n + 1))
+done
+[ -e /sys/class/net/mini-olt ] ||
+	fail "mini-olt netdev missing (DTB or npu.ko not the mini-OLT build)"
+[ -e /sys/class/net/fttr0 ] ||
+	fail "fttr0 data netdev missing"
+
+# The bit-bang loader returns 0 only when the FPGA reports DONE=1.
+if ! grep -q '^g7615_gpio_probe ' /proc/modules; then
+	insmod "$MODDIR/g7615_gpio_probe.ko" experiment_done=1 >> "$LOG" 2>&1 ||
+		fail "cannot load g7615_gpio_probe.ko"
+fi
+if ! grep -q '^g7615_bitbang_loader ' /proc/modules; then
+	insmod "$MODDIR/g7615_bitbang_loader.ko" do_load=1 >> "$LOG" 2>&1 ||
+		fail "FPGA bitstream load failed or DONE not asserted"
+fi
+
+# Per-unit calibration is read from this device's own parameter-tags MTD.
+"$BINDIR/g7615_miniolt_cal_extract" /dev/mtd2 "$CAL" >> "$LOG" 2>&1 ||
+	fail "per-unit UX3326 calibration extraction failed"
+[ -s "$CAL" ] || fail "calibration blob is empty"
+
+"$BINDIR/g7615_ux3326_init_stage" /dev/i2c-1 "$CAL" \
+	> "$RUN/ux3326-init.log" 2>&1 ||
+	fail "UX3326 static initialization failed (see $RUN/ux3326-init.log)"
+
+# Kernel compatibility layer for the vendor ARM32 stack, with TX safety lease.
+if grep -q '^g7615_peripheral_compat ' /proc/modules; then
+	LEASE=$(cat /sys/module/g7615_peripheral_compat/parameters/lease_ms \
+		2>/dev/null)
+	[ "$LEASE" = "5000" ] || rmmod g7615_peripheral_compat 2>/dev/null
+fi
+grep -q '^g7615_peripheral_compat ' /proc/modules ||
+	insmod "$MODDIR/g7615_peripheral_compat.ko" allow_writes=1 \
+		trace_limit=0 lease_ms=5000 >> "$LOG" 2>&1 ||
+	fail "cannot load g7615_peripheral_compat.ko with TX lease"
+
+ip link set mini-olt up promisc on >> "$LOG" 2>&1 ||
+	fail "cannot bring up mini-olt"
+ip link set fttr0 up >> "$LOG" 2>&1 ||
+	fail "cannot bring up fttr0"
+
+if [ "$AUTO_BRIDGE" = "1" ]; then
+	n=0
+	while [ ! -d /sys/class/net/br-lan ] && [ "$n" -lt 30 ]; do
+		sleep 1
+		n=$((n + 1))
+	done
+	if [ -d /sys/class/net/br-lan ]; then
+		ip link set fttr0 master br-lan >> "$LOG" 2>&1 ||
+			log "WARN: could not attach fttr0 to br-lan"
+	else
+		log "WARN: br-lan not found; fttr0 left standalone"
+	fi
+fi
+
+while :; do
+	"$BINDIR/g7615_tx_heartbeat" >/dev/null 2>&1 &
+	HB_PID=$!
+	sleep 1
+
+	(
+		cd "$LIBEXEC" || exit 1
+		PATH="$LIBEXEC:$PATH"
+		export PATH
+		exec "$BINDIR/g7615_pty_run" "$XP_LOG" \
+			"$LIBEXEC/lib/ld-linux.so.3" \
+			--library-path "$LIBEXEC/lib" \
+			"$LIBEXEC/xpondrv"
+	) >/dev/null 2>&1 &
+	XP_PID=$!
+	log "xpondrv started pid=$XP_PID heartbeat pid=$HB_PID"
+
+	while kill -0 "$HB_PID" 2>/dev/null &&
+	      kill -0 "$XP_PID" 2>/dev/null; do
+		sleep 5
+	done
+
+	kill -9 "$XP_PID" 2>/dev/null
+	kill -9 "$HB_PID" 2>/dev/null
+	wait "$XP_PID" 2>/dev/null
+	wait "$HB_PID" 2>/dev/null
+	XP_PID=""
+	HB_PID=""
+	killall -9 xpondrv 2>/dev/null
+	txoff
+	log "xpondrv or heartbeat exited; TX forced off; restarting in 5 s"
+	sleep 5
+done

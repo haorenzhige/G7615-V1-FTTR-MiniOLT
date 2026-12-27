@@ -1,0 +1,2 @@
+config global 'global'
+	option default_onu_model 'ZTE G1610'

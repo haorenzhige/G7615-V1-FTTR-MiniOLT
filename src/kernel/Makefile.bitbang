@@ -1,0 +1,1 @@
+obj-m := g7615_bitbang_loader.o

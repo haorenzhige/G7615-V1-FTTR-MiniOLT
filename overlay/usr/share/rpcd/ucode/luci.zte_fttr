@@ -1,0 +1,836 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * LuCI backend for G7615 V1 (ZX279132 + XC7A100T FPGA + UX3326).
+ *
+ * The upstream package talks to zte-fttrd (ZX279201 companion OLT).  This
+ * firmware uses the separate g7615-miniolt stack (vendor xpondrv + FPGA
+ * mini-OLT + 0x0702/GEM256 software bridge), so this backend exposes the same
+ * dashboard schema from the real V1 data sources instead:
+ *   - /usr/sbin/zte-ponctl status-json      (upstream PON + GN28L95 DDM)
+ *   - /tmp/g7615-miniolt/ui_status          (statusd snapshot)
+ *   - /tmp/g7615-miniolt/xpondrv.log        (vendor OMCI/ONU debug output)
+ *   - /sys/class/net/fttr0/*                (bridge port counters/master)
+ *   - /tmp/dhcp.leases + bridge FDB          (downstream G1610 LAN address)
+ *   - /usr/bin/g7615_ux3326_diag             (read-only 1490nm DDM)
+ *
+ * REDLINE: rpcd-mod-ucode executes synchronously inside rpcd's single-threaded
+ * uloop. Never invoke any ubus object hosted by rpcd itself (luci.*, file,
+ * session, uci, iwinfo), or rpcd will self-deadlock.
+ */
+'use strict';
+
+import { readfile, access, popen } from 'fs';
+import { cursor } from 'uci';
+import { connect } from 'ubus';
+
+let _ubus = null;
+let _pon_cache = null;
+let _pon_cache_ts = 0;
+
+const RUN = '/tmp/g7615-miniolt';
+const STATUS_FILE = RUN + '/ui_status';
+const XPON_LOG = RUN + '/xpondrv.log';
+const CAL_FILE = RUN + '/bob_ux3326.bin';
+
+function bus() {
+	if (!_ubus)
+		_ubus = connect(null, 3);
+	return _ubus;
+}
+
+function bus_call(obj, method, args) {
+	if (match(obj || '', /^(luci\.|file$|session$|uci$|iwinfo$)/))
+		return null;
+	const b = bus();
+	if (!b)
+		return null;
+	const res = args ? b.call(obj, method, args) : b.call(obj, method);
+	if (res == null) {
+		const err = b.error();
+		if (err == 'Connection failed' || err == 'Disconnected')
+			_ubus = null;
+	}
+	return res;
+}
+
+function mono_time() {
+	const up = readfile('/proc/uptime');
+	if (up)
+		return int(split(up, /[ .]/)[0]);
+	return time();
+}
+
+function clean_ascii(s, max_len) {
+	const raw = '' + (s ?? '');
+	let out = '';
+	for (let i = 0; i < length(raw); i++) {
+		const b = ord(raw, i);
+		if ((b >= 0x20 && b <= 0x7e) || b >= 0x80)
+			out += substr(raw, i, 1);
+	}
+	const t = trim(out);
+	if (!max_len || length(t) <= max_len)
+		return t;
+	let cut = max_len;
+	while (cut > 0 && (ord(t, cut) & 0xc0) == 0x80)
+		cut--;
+	return substr(t, 0, cut);
+}
+
+function read_int(path) {
+	const v = trim(readfile(path) || '');
+	return match(v, /^-?[0-9]+$/) ? +v : 0;
+}
+
+function num_or_null(v) {
+	if (v == null || v == '')
+		return null;
+	const s = trim('' + v);
+	if (!match(s, /^-?[0-9]+(\.[0-9]+)?$/))
+		return null;
+	return +s;
+}
+
+function truthy(v) {
+	if (v === true || v === 1)
+		return true;
+	if (v === false || v === 0 || v == null)
+		return false;
+	const s = '' + v;
+	return s == '1' || s == 'true' || s == 'on';
+}
+
+function valid_sn(sn) {
+	return match(sn || '', /^[A-Z]{4}[0-9A-Fa-f]{8}$|^[0-9A-Fa-f]{16}$/) != null;
+}
+
+function valid_mac(s) {
+	return match('' + (s ?? ''), /^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$/) != null;
+}
+
+function ip4_int(s) {
+	const m = match('' + (s ?? ''), /^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$/);
+	if (!m)
+		return null;
+	let n = 0;
+	for (let i = 1; i <= 4; i++) {
+		const o = +m[i];
+		if (o > 255)
+			return null;
+		n = n * 256 + o;
+	}
+	return n;
+}
+
+function has_companion_fttr_dt() {
+	return !!(access('/sys/firmware/devicetree/base/soc/ethernet@19000000/zte,companion-fttr') ||
+		  access('/proc/device-tree/soc/ethernet@19000000/zte,companion-fttr'));
+}
+
+function has_pon_dual_bob() {
+	for (let base in [
+		'/sys/firmware/devicetree/base/soc/ethernet@19000000/pon',
+		'/proc/device-tree/soc/ethernet@19000000/pon'
+	]) {
+		if (access(`${base}/zte,gpon-i2c`) ||
+		    access(`${base}/gpon-txp-gpios`) ||
+		    access(`${base}/gpon-mux-gpios`))
+			return true;
+	}
+	return false;
+}
+
+function read_ponctl_status_json() {
+	const now = mono_time();
+	if (_pon_cache != null && (now - _pon_cache_ts) >= 0 && (now - _pon_cache_ts) < 5)
+		return _pon_cache;
+	if (!access('/usr/sbin/zte-ponctl', 'x') || !access('/dev/zte-pon'))
+		return null;
+	const fp = popen('/usr/sbin/zte-ponctl status-json 2>/dev/null', 'r');
+	if (!fp)
+		return null;
+	const raw = fp.read('all');
+	const rc = fp.close();
+	if (rc !== 0 || !raw || !length(trim(raw)))
+		return null;
+	try {
+		const parsed = json(raw);
+		if (type(parsed) == 'object') {
+			_pon_cache = parsed;
+			_pon_cache_ts = now;
+			return parsed;
+		}
+	} catch (e) {}
+	return null;
+}
+
+function query_upstream_pon(uci) {
+	const up = {
+		present: !!access('/sys/class/net/pon'),
+		mode: 'gpon',
+		state: 'OFFLINE',
+		online: false,
+		service_ready: false,
+		chip: '',
+		dual_bob: has_pon_dual_bob(),
+		rx_dbm: null,
+		tx_dbm: null,
+		wan_up: false,
+		wan_proto: '',
+		wan_ip: ''
+	};
+
+	if (uci.load('pon')) {
+		const m = uci.get('pon', 'main', 'mode') ||
+			  uci.get('pon', 'global', 'pon_mode') ||
+			  uci.get('pon', 'pon', 'mode');
+		if (m)
+			up.mode = lc(m);
+	}
+
+	const parsed = read_ponctl_status_json();
+	if (type(parsed) == 'object') {
+		const drv = parsed?.driver || parsed?.drv;
+		if (type(drv) == 'object') {
+			up.mode = lc(drv.mode || up.mode);
+			up.state = clean_ascii(drv.onu_state || up.state, 32);
+			const rx_los = (drv.rx_los === true || drv.rx_los === 1 || drv.rx_los == '1');
+			const state_ok = (drv.onu_state_num == 5) ||
+				(match(up.state, /^O5|EPON_LINK_UP|REGISTERED|OPERATION/i) != null);
+			up.online = state_ok && !rx_los;
+			up.service_ready = (drv.service_ready === true || drv.service_ready === 1 || drv.service_ready == '1');
+		}
+		const opt = parsed?.optical || parsed?.ddm;
+		if (type(opt) == 'object') {
+			up.rx_dbm = opt.rx_power_dbm;
+			up.tx_dbm = opt.tx_power_dbm;
+			const raw_chip = (opt.chip && opt.chip != 'unknown') ? opt.chip :
+					 ((opt.calib_chip && opt.calib_chip != 'unknown') ? opt.calib_chip : '');
+			up.chip = clean_ascii(raw_chip, 24);
+		}
+		if (type(parsed?.capabilities) == 'object' && parsed.capabilities.dual_bob != null)
+			up.dual_bob = !!parsed.capabilities.dual_bob;
+	} else if (up.present) {
+		const carrier = read_int('/sys/class/net/pon/carrier');
+		up.online = (carrier == 1);
+		up.state = up.online ? 'O5 (Operation)' : 'O1/LOS';
+	}
+
+	const wan_st = bus_call('network.interface.wan', 'status');
+	if (type(wan_st) == 'object') {
+		up.wan_up = !!wan_st.up;
+		up.wan_proto = wan_st.proto || '';
+		up.wan_ip = wan_st['ipv4-address']?.[0]?.address || '';
+	}
+	return up;
+}
+
+function read_status_file() {
+	const raw = readfile(STATUS_FILE);
+	if (!raw)
+		return null;
+	const kv = {};
+	for (let line in split(raw, '\n')) {
+		const t = trim(line);
+		const p = index(t, '=');
+		if (p > 0)
+			kv[trim(substr(t, 0, p))] = trim(substr(t, p + 1));
+	}
+	const ts = num_or_null(kv.ts);
+	if (ts == null || mono_time() - int(ts) > 20)
+		return null;
+	return kv;
+}
+
+function pid_alive(name) {
+	const fp = popen('pidof ' + name + ' 2>/dev/null', 'r');
+	if (!fp)
+		return false;
+	const raw = fp.read('all');
+	fp.close();
+	return raw != null && length(trim(raw)) > 0;
+}
+
+function service_running(kv) {
+	if (kv && kv.xpondrv == '1' && kv.heartbeat == '1' && kv.supervisor == '1')
+		return true;
+	if (kv && (kv.xpondrv == '0' || kv.heartbeat == '0' || kv.supervisor == '0'))
+		return false;
+	return pid_alive('ld-linux.so.3') &&
+	       pid_alive('g7615_tx_heartbeat') &&
+	       pid_alive('g7615-miniolt-supervisor');
+}
+
+function last_log_state() {
+	const out = {
+		sn: '', eqd: null,
+		online: false, mibupload: false, work: false,
+		alm_sync: false, mibreset: false
+	};
+	const raw = readfile(XPON_LOG);
+	if (!raw)
+		return out;
+	for (let line in split(raw, '\n')) {
+		const s = match(line, /Ops sn:[ ]+([A-Za-z0-9]+)/);
+		if (s)
+			out.sn = uc(s[1]);
+		const e = match(line, /Eqd:[ ]+([0-9]+)/);
+		if (e)
+			out.eqd = +e[1];
+		const m = match(line, /\[online,mibuploadSucc,work,almSyncSucc,mibResetSucc\]\.\.\.\[([01]),([01]),([01]),([01]),([01])\]/);
+		if (m) {
+			out.online = m[1] == '1';
+			out.mibupload = m[2] == '1';
+			out.work = m[3] == '1';
+			out.alm_sync = m[4] == '1';
+			out.mibreset = m[5] == '1';
+		}
+	}
+	return out;
+}
+
+function read_leases_simple() {
+	const out = [];
+	for (let line in split(readfile('/tmp/dhcp.leases') || '', '\n')) {
+		const c = split(trim(line), /[ \t]+/);
+		if (length(c) < 4 || !valid_mac(c[1]))
+			continue;
+		const ipn = ip4_int(c[2]);
+		if (ipn == null)
+			continue;
+		push(out, {
+			ip: c[2], ipn: ipn, mac: lc(c[1]),
+			hostname: (c[3] == '*') ? '' : clean_ascii(c[3], 63)
+		});
+	}
+	return out;
+}
+
+function read_arp_simple() {
+	const out = [];
+	let first = true;
+	for (let line in split(readfile('/proc/net/arp') || '', '\n')) {
+		if (first) { first = false; continue; }
+		const c = split(trim(line), /[ \t]+/);
+		if (length(c) < 4 || c[2] == '0x0' || !valid_mac(c[3]))
+			continue;
+		const ipn = ip4_int(c[0]);
+		if (ipn != null)
+			push(out, { ip: c[0], ipn: ipn, mac: lc(c[3]), hostname: '' });
+	}
+	return out;
+}
+
+function bridge_fdb_macs() {
+	const out = [];
+	const seen = {};
+	const fp = popen('bridge fdb show brport fttr0 2>/dev/null', 'r');
+	if (!fp)
+		return out;
+	const raw = fp.read('all');
+	fp.close();
+	for (let line in split(raw || '', '\n')) {
+		const c = split(trim(line), /[ \t]+/);
+		if (length(c) >= 3 && length(c[0]) == 17 && valid_mac(c[0]) &&
+		    c[1] == 'master' && c[2] == 'br-lan' && c[4] != 'permanent') {
+			const m = lc(c[0]);
+			if (!seen[m]) {
+				seen[m] = true;
+				push(out, m);
+			}
+		}
+	}
+	return out;
+}
+
+function get_fdb_macs(kv) {
+	if (kv && kv.fdb) {
+		const out = [];
+		const seen = {};
+		for (let x in split(kv.fdb, ',')) {
+			const m = lc(trim(x));
+			if (valid_mac(m) && !seen[m]) {
+				seen[m] = true;
+				push(out, m);
+			}
+		}
+		return out;
+	}
+	return bridge_fdb_macs();
+}
+
+function parse_diag(raw) {
+	const out = {
+		ok: false, cal_ok: false, cal_crc: '',
+		temp_c: null, vcc_v: null, bias_ma: null, tx_dbm: null
+	};
+	if (!raw)
+		return out;
+	for (let line in split(raw, '\n')) {
+		const c = match(line, /crc_ok=([01])/);
+		if (c)
+			out.cal_ok = c[1] == '1';
+		const crc = match(line, /stored_crc32=([^ ]+)/);
+		if (crc)
+			out.cal_crc = clean_ascii(crc[1], 16);
+		const d = match(line, /DDM decoded: temp=([-0-9.]+) C vcc=([-0-9.]+) V bias=([-0-9.]+) mA txp=([-0-9.]+) dBm/);
+		if (d) {
+			out.temp_c = num_or_null(d[1]);
+			out.vcc_v = num_or_null(d[2]);
+			out.bias_ma = num_or_null(d[3]);
+			out.tx_dbm = num_or_null(d[4]);
+			out.ok = out.temp_c != null;
+		}
+	}
+	return out;
+}
+
+function ddm_from_kv(kv) {
+	if (!kv || kv.ddm_ok != '1')
+		return null;
+	const out = {
+		ok: true, cal_ok: kv.cal_ok == '1', cal_crc: kv.cal_crc || '',
+		temp_c: num_or_null(kv.temp_c), vcc_v: num_or_null(kv.vcc_v),
+		bias_ma: num_or_null(kv.bias_ma), tx_dbm: num_or_null(kv.tx_dbm)
+	};
+	return (out.temp_c != null) ? out : null;
+}
+
+function query_ddm() {
+	if (!access('/usr/bin/g7615_ux3326_diag', 'x') || !access('/dev/i2c-1') || !access(CAL_FILE))
+		return null;
+	const fp = popen('/usr/bin/g7615_ux3326_diag /dev/i2c-1 ' + CAL_FILE + ' 2>/dev/null', 'r');
+	if (!fp)
+		return null;
+	const raw = fp.read('all');
+	fp.close();
+	const out = parse_diag(raw);
+	return out.ok ? out : null;
+}
+
+function get_saved_onus(uci) {
+	const saved = {};
+	if (uci.load('zte_fttr')) {
+		uci.foreach('zte_fttr', 'onu', (s) => {
+			if (s.sn) {
+				const sn = uc(s.sn);
+				saved[sn] = {
+					alias: clean_ascii(s.alias || '', 32),
+					model: clean_ascii(s.model || '', 32)
+				};
+			}
+		});
+	}
+	return saved;
+}
+
+function mgmt_defaults() {
+	return {
+		present: false, enabled: false,
+		vid: 4000, ipaddr: '172.31.254.1',
+		netmask: '255.255.255.0', lan_access: false
+	};
+}
+
+function query_fttr_bridge() {
+	return {
+		netdev_present: !!access('/sys/class/net/fttr0'),
+		in_br_lan: !!access('/sys/class/net/fttr0/master'),
+		rx_bytes: read_int('/sys/class/net/fttr0/statistics/rx_bytes'),
+		tx_bytes: read_int('/sys/class/net/fttr0/statistics/tx_bytes'),
+		rx_packets: read_int('/sys/class/net/fttr0/statistics/rx_packets'),
+		tx_packets: read_int('/sys/class/net/fttr0/statistics/tx_packets')
+	};
+}
+
+function build_onu(sn, live, online, flags, mgmt_ip, mgmt_mac, host, lan_devices, eqd, saved) {
+	const sv = saved[sn] || {};
+	const default_model = saved.__default_model || 'ZTE FTTR 从光猫';
+	const model = sv.model || default_model;
+	const alias = sv.alias || model;
+	const display = alias || model || sn;
+	const state = online ? ((flags.work || flags.mibreset) ? 'O5 · OMCI 就绪' : 'O5') : '离线';
+	return {
+		onu_id: live ? 1 : -1,
+		sn: sn,
+		alias: alias,
+		model: model,
+		display_name: display,
+		online: online,
+		blocked: false,
+		whitelisted: true,
+		state: state,
+		offline_reason: '',
+		distance_m: 0,
+		olt_rx_dbm: null,
+		onu_rx_dbm: null,
+		onu_tx_dbm: null,
+		onu_optical_fixed: false,
+		onu_rx_raw_dbm: null,
+		onu_tx_raw_dbm: null,
+		data_gem: 256,
+		uptime_s: 0,
+		unis: [],
+		auth_state: 'open',
+		auth_status: 0,
+		auth_me: 'none',
+		loid: '',
+		auth_attempts: 0,
+		auth_rejects: 0,
+		auth_retry_s: 0,
+		service_open: online,
+		web: (online && mgmt_ip) ? { ip: mgmt_ip, path: '/', source: 'lan' } :
+			{ ip: '', path: '/', source: '' },
+		mgmt_ip: online ? mgmt_ip : '',
+		mgmt_mac: online ? mgmt_mac : '',
+		mac: online ? mgmt_mac : '',
+		mgmt_hostname: online ? host : '',
+		lan_devices: online ? lan_devices : [],
+		eqd: online ? eqd : null,
+		omci: {
+			online: online,
+			mibupload: online && flags.mibupload,
+			work: online && flags.work,
+			alm_sync: online && flags.alm_sync,
+			mibreset: online && flags.mibreset
+		}
+	};
+}
+
+function build_dashboard() {
+	const uci = cursor();
+
+	uci.load('g7615_miniolt');
+	const gm = uci.get_all('g7615_miniolt', 'main') || {};
+	const enabled = !(gm.enabled == '0' || gm.enabled === false);
+	const auto_bridge = !(gm.auto_bridge == '0' || gm.auto_bridge === false);
+
+	uci.load('zte_fttr');
+	const gf = uci.get_all('zte_fttr', 'global') || {};
+	const default_model = clean_ascii(gf.default_onu_model || 'ZTE FTTR 从光猫', 32);
+	const saved = get_saved_onus(uci);
+	saved.__default_model = default_model;
+
+	const kv = read_status_file();
+	let running = service_running(kv);
+
+	let flags = {
+		online: false, mibupload: false, work: false,
+		alm_sync: false, mibreset: false
+	};
+	let sn = '', eqd = null;
+	if (kv) {
+		flags.online = kv.online == '1';
+		flags.mibupload = kv.mibupload == '1';
+		flags.work = kv.work == '1';
+		flags.alm_sync = kv.alm_sync == '1';
+		flags.mibreset = kv.mibreset == '1';
+		sn = uc(kv.sn || '');
+		eqd = num_or_null(kv.eqd);
+	}
+	if (!kv || !sn) {
+		const ls = last_log_state();
+		if (!kv) {
+			flags.online = ls.online;
+			flags.mibupload = ls.mibupload;
+			flags.work = ls.work;
+			flags.alm_sync = ls.alm_sync;
+			flags.mibreset = ls.mibreset;
+		}
+		if (!sn)
+			sn = ls.sn;
+		if (eqd == null)
+			eqd = ls.eqd;
+	}
+	const online = !!(running && flags.online);
+
+	let mgmt_ip = '', mgmt_mac = '', mgmt_host = '';
+	const fdb_macs = get_fdb_macs(kv);
+	const fdb_set = {};
+	for (let m in fdb_macs)
+		fdb_set[m] = true;
+
+	const leases = read_leases_simple();
+	const behind = [];
+	for (let l in leases) {
+		if (fdb_set[l.mac])
+			push(behind, l);
+	}
+	sort(behind, (a, b) => a.ipn - b.ipn);
+	if (length(behind)) {
+		mgmt_ip = behind[0].ip;
+		mgmt_mac = behind[0].mac;
+		mgmt_host = behind[0].hostname;
+	} else {
+		const arp = [];
+		for (let a in read_arp_simple()) {
+			if (fdb_set[a.mac])
+				push(arp, a);
+		}
+		sort(arp, (a, b) => a.ipn - b.ipn);
+		if (length(arp)) {
+			mgmt_ip = arp[0].ip;
+			mgmt_mac = arp[0].mac;
+		}
+	}
+	const lan_devices = [];
+	for (let l in behind) {
+		push(lan_devices, {
+			ip: l.ip, mac: l.mac, hostname: l.hostname
+		});
+	}
+
+	const onus = [];
+	if (sn) {
+		push(onus, build_onu(sn, true, online, flags, mgmt_ip, mgmt_mac,
+			mgmt_host, lan_devices, eqd, saved));
+	} else {
+		for (let ssn, sv in saved) {
+			if (ssn == '__default_model')
+				continue;
+			push(onus, build_onu(ssn, false, false, flags, '', '', '',
+				[], null, saved));
+		}
+	}
+
+	const ddm = ddm_from_kv(kv) || query_ddm();
+	const tx_dbm = ddm ? ddm.tx_dbm : null;
+	const bias_ma = ddm ? ddm.bias_ma : null;
+	const temp_c = ddm ? ddm.temp_c : null;
+	const vcc_v = ddm ? ddm.vcc_v : null;
+	const laser_on = !!(running && ddm &&
+		((bias_ma != null && bias_ma >= 1.0) ||
+		 (tx_dbm != null && tx_dbm > -20.0)));
+
+	let online_count = 0;
+	for (let o in onus)
+		if (o.online)
+			online_count++;
+
+	const hw_supported = has_companion_fttr_dt() || !!access('/sys/class/net/fttr0');
+
+	return {
+		supported: hw_supported,
+		v1_mode: true,
+		service_running: running,
+		board_model: 'G7615 V1 主网关',
+		hw_desc: 'ZX279132 + XC7A100T FPGA + UX3326',
+		path_note: '0x0702/GEM256 软件桥接',
+		config: {
+			enabled: enabled,
+			auto_bridge: auto_bridge,
+			auth_mode: 'auto',
+			hairpin: false,
+			hw_upstream: false,
+			dba_mode: 'static',
+			guaranteed_mbps: 0,
+			max_mbps: 0,
+			iptv_vlan: 0,
+			loid_auth: 'legacy',
+			loid_me: 'auto',
+			loid_profile: 'ct_fttr',
+			loid: '',
+			loid_password_set: false,
+			loid_dup_check: false,
+			loid_retry_sec: 30,
+			onu_optical_fix: false
+		},
+		upstream_pon: query_upstream_pon(uci),
+		mgmt: mgmt_defaults(),
+		datapath: query_fttr_bridge(),
+		service: {
+			helper_fresh: !!kv,
+			xpondrv: (kv ? kv.xpondrv == '1' : running),
+			heartbeat: (kv ? kv.heartbeat == '1' : running),
+			supervisor: (kv ? kv.supervisor == '1' : running)
+		},
+		olt: {
+			hw_ready: !!(hw_supported && running && access('/sys/class/net/mini-olt')),
+			laser_on: laser_on,
+			calibrated: !!(ddm && ddm.cal_ok),
+			cal_crc32: (ddm && ddm.cal_crc) ? ddm.cal_crc : '--',
+			cal_loaded: !!access(CAL_FILE),
+			cal_file: 'bob_ux3326.bin',
+			bob_chip: 'UX3326',
+			bob_id_ok: ddm ? !!ddm.ok : null,
+			tx_dbm: tx_dbm,
+			bias_ma: bias_ma,
+			temp_c: temp_c,
+			vcc_v: vcc_v,
+			loid_invalid: false,
+			onu_optical_fix: false,
+			hw_upstream_active: false,
+			hw_upstream_error: null,
+			online_count: online_count,
+			dba_mode_active: null,
+			dba_fallback_reason: '',
+			dba_fallbacks: 0
+		},
+		onus: onus
+	};
+}
+
+function default_model_now() {
+	const uci = cursor();
+	uci.load('zte_fttr');
+	const gf = uci.get_all('zte_fttr', 'global') || {};
+	return clean_ascii(gf.default_onu_model || 'ZTE FTTR 从光猫', 32);
+}
+
+const methods = {
+	get_dashboard: {
+		call: function() {
+			return build_dashboard();
+		}
+	},
+
+	set_global: {
+		args: { payload: {} },
+		call: function(req) {
+			const p = req.args?.payload || {};
+			const enabled = truthy(p.enabled);
+			const auto_bridge = truthy(p.auto_bridge);
+
+			const uci = cursor();
+			uci.load('g7615_miniolt');
+			const gm = uci.get_all('g7615_miniolt', 'main') || {};
+			const old_enabled = !(gm.enabled == '0' || gm.enabled === false);
+			const old_bridge = !(gm.auto_bridge == '0' || gm.auto_bridge === false);
+			const kv = read_status_file();
+			const was_running = service_running(kv);
+
+			if (!uci.get('g7615_miniolt', 'main'))
+				uci.set('g7615_miniolt', 'main', 'g7615_miniolt');
+			uci.set('g7615_miniolt', 'main', 'enabled', enabled ? '1' : '0');
+			uci.set('g7615_miniolt', 'main', 'auto_bridge', auto_bridge ? '1' : '0');
+			uci.commit('g7615_miniolt');
+
+			if (enabled && auto_bridge != old_bridge) {
+				if (auto_bridge)
+					system(['/bin/sh', '-c', 'ip link set fttr0 master br-lan 2>/dev/null']);
+				else
+					system(['/bin/sh', '-c', 'ip link set fttr0 nomaster 2>/dev/null']);
+			}
+
+			let restarted = false;
+			if (enabled != old_enabled) {
+				restarted = true;
+				if (enabled)
+					system(['/bin/sh', '-c', '(/etc/init.d/g7615-miniolt start >/dev/null 2>&1) &']);
+				else
+					system(['/bin/sh', '-c', '(/etc/init.d/g7615-miniolt stop >/dev/null 2>&1) &']);
+			} else if (auto_bridge != old_bridge && enabled) {
+				/* The running supervisor exports auto_bridge only at start. */
+				restarted = true;
+				system(['/bin/sh', '-c', '(/etc/init.d/g7615-miniolt restart >/dev/null 2>&1) &']);
+			}
+
+			return {
+				ok: true,
+				restarted: restarted,
+				would_run: enabled,
+				was_running: was_running,
+				enabled: enabled,
+				auto_bridge: auto_bridge
+			};
+		}
+	},
+
+	save_onu: {
+		args: { payload: {} },
+		call: function(req) {
+			const p = req.args?.payload || {};
+			const sn = uc(trim('' + (p.sn ?? '')));
+			if (!valid_sn(sn))
+				return { ok: false, error: '从光猫 SN 格式错误（需为 12 位如 ZTEGD211A61B 或 16 位十六进制）' };
+
+			const alias = clean_ascii(p.alias ?? '', 32);
+			const model = clean_ascii(p.model ?? '', 32) || default_model_now();
+			const sec = `onu_${lc(sn)}`;
+			const uci = cursor();
+			uci.load('zte_fttr');
+			uci.set('zte_fttr', sec, 'onu');
+			uci.set('zte_fttr', sec, 'sn', sn);
+			if (length(alias))
+				uci.set('zte_fttr', sec, 'alias', alias);
+			else
+				uci.delete('zte_fttr', sec, 'alias');
+			uci.set('zte_fttr', sec, 'model', model);
+			uci.commit('zte_fttr');
+			return { ok: true };
+		}
+	},
+
+	delete_onu: {
+		args: { payload: {} },
+		call: function(req) {
+			const sn = uc(trim('' + (req.args?.payload?.sn ?? '')));
+			const uci = cursor();
+			uci.load('zte_fttr');
+			uci.foreach('zte_fttr', 'onu', (s) => {
+				if (uc(s.sn || '') == sn)
+					uci.delete('zte_fttr', s['.name']);
+			});
+			uci.commit('zte_fttr');
+			return { ok: true };
+		}
+	},
+
+	get_mgmt_leases: {
+		call: function() {
+			return {
+				mgmt: mgmt_defaults(),
+				iface: { present: false, up: false, device: '', address: '' },
+				leases: [],
+				slaves: []
+			};
+		}
+	},
+
+	set_loid: {
+		args: { payload: {} },
+		call: function() {
+			return { ok: false, error: '当前 G7615 V1 mini-OLT 固件使用原厂 xpondrv 自动准入，不支持 AV5 的 LOID 认证配置' };
+		}
+	},
+
+	set_mgmt: {
+		args: { payload: {} },
+		call: function() {
+			return { ok: false, error: '当前 G7615 V1 mini-OLT 固件不支持 AV5 的管理 VLAN / DBA 配置' };
+		}
+	},
+
+	olt_action: {
+		args: { payload: {} },
+		call: function(req) {
+			const p = req.args?.payload || {};
+			const cmd = '' + (p.cmd ?? '');
+			const running = service_running(read_status_file());
+
+			if (cmd == 'laser_off') {
+				if (running)
+					system(['/bin/sh', '-c', '(/etc/init.d/g7615-miniolt stop >/dev/null 2>&1) &']);
+				return { ok: true, pending: true };
+			}
+			if (cmd == 'laser_on') {
+				if (running)
+					system(['/bin/sh', '-c', '(/etc/init.d/g7615-miniolt restart >/dev/null 2>&1) &']);
+				else
+					system(['/bin/sh', '-c', '(/etc/init.d/g7615-miniolt start >/dev/null 2>&1) &']);
+				return { ok: true, pending: true };
+			}
+			if (cmd == 'rescan') {
+				if (!running)
+					return { ok: false, error: '下行 FTTR 服务未运行，无法扫描' };
+				system(['/bin/sh', '-c', '(/usr/sbin/g7615-fttr-scan >/dev/null 2>&1) &']);
+				return { ok: true, pending: true };
+			}
+			if (cmd in [ 'reboot_onu', 'isolate_onu', 'unisolate_onu', 'reauth' ])
+				return { ok: false, error: '当前 G7615 V1 mini-OLT 固件不支持对从光猫执行该操作' };
+			return { ok: false, error: '不支持的控制命令' };
+		}
+	}
+};
+
+return { 'luci.zte_fttr': methods };

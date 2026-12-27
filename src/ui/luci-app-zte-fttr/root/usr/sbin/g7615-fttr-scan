@@ -1,0 +1,18 @@
+#!/bin/sh
+# Refresh the vendor mini-OLT debug view after the user asks LuCI to rescan.
+# The OLT itself continuously discovers ONUs; this only refreshes the status
+# and ONU table printed by xpondrv.
+LIB=/usr/libexec/g7615-miniolt
+cd "$LIB" || exit 1
+
+run() {
+	./lib/ld-linux.so.3 --library-path ./lib ./minioltdebug "$@" >/dev/null 2>&1
+}
+
+run OmciShowOntState 0 1
+sleep 1
+run showOltMacMuxOnuTable 0 0
+sleep 1
+run showOltMacMuxOnuTable 0 1
+sleep 1
+run OmciShowOntState 0 1

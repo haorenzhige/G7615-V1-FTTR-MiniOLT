@@ -1,0 +1,10 @@
+#!/bin/sh
+
+[ "$ACTION" = "ifup" ] || exit 0
+
+case "$DEVICE" in
+br-lan)
+	[ -e /sys/class/net/fttr0 ] &&
+		ip link set fttr0 master br-lan 2>/dev/null
+	;;
+esac

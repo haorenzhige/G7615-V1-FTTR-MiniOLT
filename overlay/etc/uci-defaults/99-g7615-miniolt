@@ -1,0 +1,4 @@
+#!/bin/sh
+
+[ -x /etc/init.d/g7615-miniolt ] && /etc/init.d/g7615-miniolt enable
+exit 0

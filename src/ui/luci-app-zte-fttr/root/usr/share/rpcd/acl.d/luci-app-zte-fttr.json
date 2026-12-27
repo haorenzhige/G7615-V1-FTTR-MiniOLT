@@ -1,0 +1,35 @@
+{
+	"luci-app-zte-fttr": {
+		"description": "ZTE G7615 V1 FTTR mini-OLT downlink overview, ONU state and UX3326 DDM diagnostics",
+		"read": {
+			"uci": [
+				"pon",
+				"network"
+			],
+			"ubus": {
+				"luci.zte_fttr": [
+					"get_dashboard",
+					"get_mgmt_leases"
+				],
+				"luci.zmesh": [
+					"get_dashboard"
+				]
+			}
+		},
+		"write": {
+			"uci": [
+				"network"
+			],
+			"ubus": {
+				"luci.zte_fttr": [
+					"set_global",
+					"set_loid",
+					"set_mgmt",
+					"save_onu",
+					"delete_onu",
+					"olt_action"
+				]
+			}
+		}
+	}
+}
